@@ -6,10 +6,14 @@
 - [x] 路由器改為 Archer AX53（Wi-Fi 6）：C5 停用 11ax，讓路由器改送 HT/VHT 封包。
 - [x] `monitor.py` 改用 C5 HT20/VHT20 佈局（114 bytes → 55 條子載波），I/Q 改為虛部在前。
 - [x] 韌體以 arduino-esp32 3.3.10 編譯通過。
-- [ ] 實機驗證：長度分布全為 114、無次通道、first_word_invalid 比例、無恆零欄位。
-- [ ] 實機確認結束報告的封包型別為 HT/VHT（若出現 HE 代表停用 11ax 沒生效）。
+- [x] 發射端改為第二片 C5：`firmware_tx` 以 ESP-NOW 廣播 HT20 MCS0（100 Hz），
+      `firmware_rx` 改混雜模式只收 `TX_MAC`，輸出 CSI_V5（多 TX 序號）。
+- [x] `monitor.py` 支援 CSI_V5，新增端到端（含空中）丟失統計；修正截斷行被重複計為序號跳號。
+- [ ] 實機驗證兩片對收：RX 收得到 CSI、封包型別為 HT、長度全為 114、無次通道。
+- [ ] 實機驗證 TX 的 `esp_wifi_set_mac` 生效（開機印出 `1a:00:00:00:00:00`）。
+- [ ] 量測 C5 TX → C5 RX 的實際 fps、樣本間隔分布、端到端丟失率（預期接近 100 Hz）。
+- [ ] 實機驗證：first_word_invalid 比例、無恆零欄位。
 - [ ] 評估改收 HE-LTF（約 242 條子載波、490 bytes，fps 估計降到 40~50）是否值得。
-- [ ] 量測 C5 + TP-Link AX53 的 fps 與丟失率（TCP 敲門 vs ICMP ping 各錄一次比較）。
 - [ ] 比較 5 GHz 與 2.4 GHz 的呼吸突出度，決定預設頻段。
 - [ ] 用 C5 資料重錄 EMPTY / GEO / HOLD 並重新校準門檻（前一版門檻不適用）。
 

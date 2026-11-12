@@ -2,9 +2,11 @@
 
 用一片 ESP32-C5 開發板，從 Wi-Fi 訊號中偵測人的呼吸——不需穿戴任何裝置、不需攝影機。
 
-> **C5 移植版**：本專案由 [ESP32-CSI](https://github.com/YANLUN-SU29/ESP32-CSI)（ESP32 + MERCUSYS N300）
-> 移植到 **ESP32-C5 + TP-Link Archer AX53 雙頻路由器**。韌體與 `monitor.py` 已改為 C5 的 CSI 格式，
-> 分析工具（`analyzer_gui.py`、`batch_analyze.py`、`segment_analyze.py`）不需改動即可讀新格式。
+> **C5 雙板版**：本專案由 [ESP32-CSI](https://github.com/YANLUN-SU29/ESP32-CSI)（ESP32 + MERCUSYS N300）
+> 移植到 ESP32-C5，再把發射端從路由器換成**第二片 ESP32-C5**：
+> `firmware_tx`（發射）以 ESP-NOW 定頻廣播，`firmware_rx`（接收）量 CSI 並送到 PC。
+> 不再需要路由器。分析工具（`analyzer_gui.py`、`batch_analyze.py`、`segment_analyze.py`）
+> 不需改動即可讀新資料，CSV 格式不變。
 >
 > ⚠️ **第 8、9、11、13 節的門檻、成果與實驗數據全部來自前一版硬體。** C5 的子載波數
 > （55 條 vs 110 條）、頻段（預設 5 GHz）、取樣率都不同，門檻**必須用 C5 的資料重新校準**
@@ -50,7 +52,7 @@ Wi-Fi 用 OFDM 把一個通道切成很多條「子載波」，每條子載波�
 CSI 就是這些響應的量測值，是**複數**——包含振幅（訊號衰減多少）與相位（延遲多少）。
 
 **為什麼呼吸會影響它**
-無線訊號從路由器到 ESP32 會經過多條路徑（直線、牆壁反射、人體反射），這些路徑疊加後
+無線訊號從發射端（TX）到接收端（RX）會經過多條路徑（直線、牆壁反射、人體反射），這些路徑疊加後
 形成「多徑效應」。人的胸腔起伏會改變反射路徑的長度，進而改變疊加結果——所以 CSI 會隨
 呼吸產生**週期性的微小變化**，頻率就是呼吸頻率（約 0.2 Hz，也就是 12 次/分）。
 
@@ -69,14 +71,14 @@ CSI 就是這些響應的量測值，是**複數**——包含振幅（訊號衰
 ## 3. 系統架構與資料流
 
 ```
-┌──────────────┐   Wi-Fi 封包    ┌──────────────┐
-│  路由器 (Tx) │ ◄────────────── │  ESP32 (Rx)  │
-│  TP-Link     │ ──────────────► │  ESP32-C5    │
-│  AX53        │   回傳單播封包   │              │
-└──────────────┘                 └──────┬───────┘
-                                        │ USB 序列埠
-                    ESP32 每收到一個封包就       │ 921600 baud
-                    產生一次 CSI 事件            │ CSI_V4 文字行
+┌──────────────┐  ESP-NOW 廣播   ┌──────────────┐
+│  ESP32-C5    │ ──────────────► │  ESP32-C5    │
+│  (Tx)        │  HT20 MCS0      │  (Rx)        │
+│  firmware_tx │  每 10ms 一個    │  firmware_rx │
+└──────────────┘  帶 TX 序號      └──────┬───────┘
+  只需供電                               │ USB 序列埠
+                    Rx 每收到一個 Tx 封包就      │ 921600 baud
+                    產生一次 CSI 事件            │ CSI_V5 文字行
                                         ▼
                               ┌────────────────────┐
                               │    monitor.py      │  即時錄製
@@ -93,11 +95,16 @@ CSI 就是這些響應的量測值，是**複數**——包含振幅（訊號衰
               └────────────────────┘    └────────────────────┘
 ```
 
-**關鍵設計:ESP32 為什麼要主動戳路由器**
+**關鍵設計：為什麼改用第二片 C5 當發射端**
 
-ESP32 的 CSI 引擎只在收到**單播**封包時才會觸發，廣播封包（如信標）會被過濾掉。
-所以韌體必須主動製造往返流量：每 10ms 向路由器 Port 80 送一個極小的 TCP 封包，
-逼路由器回傳 ACK，才能持續產生 CSI 事件。這就是程式碼裡說的「TCP 敲門」。
+路由器架構下，RX 必須每 10ms 向路由器「TCP 敲門」，逼它回封包才能產生 CSI；
+封包何時送回由路由器決定，TCP 重連時還會出現資料空窗。改成 C5 TX 之後：
+
+- **取樣率由 TX 的計時器決定**（`vTaskDelayUntil`，預設 10ms），廣播不等 ACK、不重傳，間隔固定
+- **不連線**：RX 以混雜模式在固定通道上聽，沒有 DHCP、重連造成的資料空窗
+- **TX 封包內帶序號**：PC 端能算出「端到端丟失」，包含空中遺失——路由器架構下量不到
+- **速率指定為 HT20 MCS0**：RX 量到的是 HT-LTF（114 bytes / 57 條），和路由器版佈局相同，
+  子載波索引與分析工具都不用改。ESP-NOW 預設的 legacy 速率只會給 LLTF，佈局不同，必須指定
 
 **分析流程（`analyzer_gui.py` / `batch_analyze.py` / `segment_analyze.py` 共用）**
 
@@ -122,23 +129,21 @@ ESP32 的 CSI 引擎只在收到**單播**封包時才會觸發，廣播封包�
 
 | 角色 | 設備 | 設定 |
 |------|------|------|
-| **發射端 (Tx)** | TP-Link Archer AX53 雙頻路由器（Wi-Fi 6） | 建議 5 GHz、**頻寬固定 20MHz**、固定通道 |
-| **接收端 (Rx)** | ESP32-C5 開發板（如 ESP32-C5-DevKitC-1） | 接 **UART 埠**（USB 轉序列晶片那個） |
+| **發射端 (Tx)** | ESP32-C5 開發板，燒 `firmware_tx` | 只需供電（USB 充電頭或行動電源即可） |
+| **接收端 (Rx)** | ESP32-C5 開發板（如 ESP32-C5-DevKitC-1），燒 `firmware_rx` | 接 PC 的 **UART 埠**（USB 轉序列晶片那個） |
 | **監測端** | Windows PC | Python 3.12 |
 
 **Python 相依套件**（`requirements.txt`）：`numpy`、`scipy`、`pandas`、`scikit-learn`、
 `matplotlib`、`pyserial`
 
 **Arduino 環境**：ESP32 board package **3.3.0 以上**（C5 需要 ESP-IDF 5.5；已用 3.3.10 編譯通過）。
-韌體用到 ESP-IDF 內建的 `esp_ping`，不需額外安裝函式庫。
+韌體只用到 ESP-IDF 內建的 ESP-NOW 與 CSI API，不需額外安裝函式庫。
 
-**路由器設定建議**（TP-Link 管理頁面 → 無線設定）：
-- 2.4 GHz 與 5 GHz **用不同的 SSID**，或在韌體 `WIFI_USE_5G` 指定頻段，避免重連時跳頻段
-- 5 GHz **頻寬設 20MHz**、**通道固定**（不要自動）。韌體已在 STA 端宣告只支援 20MHz，
-  但路由器端也鎖住最保險；若結束報告出現「次通道」警告就是這裡沒設好
-- 管理頁面維持在 Port 80（TCP 敲門的目標）
-- 若有 Smart Connect（頻段導向）或 OFDMA 選項，建議關閉
-- 路由器的 Wi-Fi 6 **不用關**：韌體已讓 C5 自己以 11n/11ac 連線（見下方差異表）
+**通道選擇**（兩片的 `WIFI_USE_5G`、`CSI_CHANNEL` 必須相同）：
+- 預設 5 GHz 通道 36。挑一個附近 AP 少的通道，並**避開自家路由器正在用的通道**
+- 5 GHz 只能用非 DFS 通道：36/40/44/48、149/153/157/161/165（52~144 需雷達偵測，ESP32 不能主動發射）
+- 2.4 GHz 建議 1、6、11 擇一
+- 國碼 `WIFI_COUNTRY` 預設 `"TW"`，決定哪些通道可發射
 
 **與前一版（ESP32 + N300）的差異**
 
@@ -148,10 +153,14 @@ ESP32 的 CSI 引擎只在收到**單播**封包時才會觸發，廣播封包�
 | 每封包 LTF | LLTF + HT-LTF 串在一起 | 只有一種（HT-LTF 或 VHT-LTF） | 子載波 110 → 55 條 |
 | CSI 長度 | 256 bytes | 114 bytes | 序列埠每行約縮短一半 |
 | CSI 設定 | `lltf_en`、`htltf_en`… | `acquire_csi_ht20`、`acquire_csi_vht`… | API 不相容，韌體不能共用 |
-| 封包型別欄位 | `rx_ctrl.sig_mode` | `rx_ctrl.cur_bb_format` | 輸出格式 V3 → V4 |
-| 連線協定 | 11b/g/n | 最高 11n（2.4G）／11ac（5G），**停用 11ax** | Wi-Fi 6 路由器改送 HT/VHT 封包，佈局維持 114 bytes |
-| 來源過濾 | 無 | 只收路由器 BSSID | 鄰居流量不再混入 |
+| 封包型別欄位 | `rx_ctrl.sig_mode` | `rx_ctrl.cur_bb_format` | 輸出格式 V3 → V4 → V5（加 TX 序號） |
+| 發射端 | 路由器（RX 用 TCP 敲門觸發） | 第二片 C5，ESP-NOW 廣播 HT20 MCS0 | 取樣率由 TX 決定、間隔固定，不需路由器 |
+| 來源過濾 | 無 | 只收 `TX_MAC`（TX 開機時設定的固定 MAC） | 鄰居流量不再混入 |
+| 丟失統計 | RX → PC 段 | 加上 TX 序號，涵蓋空中遺失 | 結束報告多一段「端到端分析」 |
 | 硬體自報無效 | 無 | `rx_channel_estimate_info_vld`、`first_word_invalid` | 無效幀丟棄並計數 |
+
+> 路由器版的 RX 韌體（TCP 敲門 / ICMP ping、停用 11ax 連 AX53）保留在 git 歷史
+> （commit `daa6ceb`），需要時可取回。
 
 ---
 
@@ -159,11 +168,15 @@ ESP32 的 CSI 引擎只在收到**單播**封包時才會觸發，廣播封包�
 
 ### 步驟 1：燒錄韌體
 
-1. Arduino IDE 開啟 `firmware.ino`（Arduino IDE 要求 `.ino` 放在同名資料夾，
-   即 `firmware/firmware.ino`，IDE 會提示自動建立）
-2. 修改 `ssid` 與 `password` 為你的路由器設定；`WIFI_USE_5G` 選頻段（1 = 5 GHz，0 = 2.4 GHz）
-3. 開發板選 **ESP32C5 Dev Module**，燒錄
-4. **燒完務必關掉 Arduino IDE 的序列埠監控視窗**——序列埠一次只能被一個程式開啟
+兩片 C5 各燒一個韌體，開發板都選 **ESP32C5 Dev Module**：
+
+1. **TX**：Arduino IDE 開啟 `firmware_tx/firmware_tx.ino`，燒錄。
+   可開序列埠監控（921600 baud）確認每秒印出 `[TX] seq ..., 本秒 100 筆`，
+   並確認 `[TX] MAC 1a:00:00:00:00:00`（若顯示無法設定 MAC，把印出的出廠 MAC 填到 RX 的 `TX_MAC`）
+2. **RX**：開啟 `firmware_rx/firmware_rx.ino`，燒錄
+3. 兩邊的 `WIFI_USE_5G`、`CSI_CHANNEL`、`TX_MAC` 必須一致（預設已一致，改一邊就要改另一邊）
+4. TX 接上任意 USB 電源，RX 接 PC
+5. **燒完務必關掉 Arduino IDE 的序列埠監控視窗**——序列埠一次只能被一個程式開啟
 
 > 若用開發板上的 USB（原生 USB-Serial/JTAG）埠而非 UART 埠，需把 Tools → USB CDC On Boot
 > 設為 Enabled，否則看不到輸出。UART 埠不需改設定，建議用它。
@@ -188,13 +201,14 @@ python monitor.py EMPTY01
 ```
 [自動] 鎖定唯一 USB 裝置：COM3 (Silicon Labs CP210x USB to UART Bridge)
 [連線] 已開啟 COM3 @ 921600 baud
-[韌體] CSI_V4 格式 | 原始長度 114 bytes (57 條子載波) | RSSI -45 dBm | VHT | 通道 36 (5GHz)
+[韌體] [RX] 已收到 TX 封包
+[韌體] CSI_V5 格式 | 原始長度 114 bytes (57 條子載波) | RSSI -45 dBm | HT | 通道 36 (5GHz)
 [擷取] HT/VHT-LTF 55 條（子載波 -28~-1、+2~+28，已剔除 DC 與 first_word 無效的 +1）
 [記錄] 振幅 + 相位，CSV 共 111 欄
 ```
 
-（上面的 RSSI、型別與通道依實際環境而定；2.4 GHz 時型別為 HT。長度**必須是 114**，
-否則代表路由器送的不是 20MHz 封包，結束報告的「佈局不符丟棄」會很大。）
+（RSSI 依距離而定；型別應為 HT、通道應為你設定的 `CSI_CHANNEL`。長度**必須是 114**，
+否則代表 TX 的 HT20 速率設定沒生效，結束報告的「佈局不符丟棄」會很大。）
 
 結束時會輸出品質報告，**這兩個數字要是 0**：
 
@@ -203,7 +217,9 @@ python monitor.py EMPTY01
 【丟失率分析】總丟失率：0 筆 (0.00%)   ✓ 無任何丟失
 ```
 
-不是 0 的話那筆資料品質有疑慮，建議重錄。
+不是 0 的話那筆資料品質有疑慮，建議重錄。另有一段**端到端分析**，以 TX 序號計算
+從 TX 發出到寫進 CSV 的總丟失（含空中遺失）。空中偶爾掉幾筆是正常的，
+超過 5% 會出現警告，見[第 10 節](#錄完發現丟失率不是-0)。
 
 ### 步驟 4：分析
 
@@ -219,29 +235,50 @@ python batch_analyze.py
 
 ## 6. 程式詳解
 
-### `firmware.ino` — ESP32 韌體
+### 兩片共用的設定（`firmware_tx.ino` 與 `firmware_rx.ino` 必須一致）
 
 | 設定 | 預設值 | 說明 |
 |------|-------|------|
-| `WIFI_USE_5G` | `1` | 頻段。1 = 只連 5 GHz；0 = 只連 2.4 GHz（固定頻段，避免重連跳頻段） |
-| `USE_ICMP_PING` | `0` | 觸發方式。0 = TCP 敲門（前一版已驗證）；1 = ICMP ping（程式碼備用，未實測） |
-| `CSI_QUEUE_LEN` | `24` | CSI 事件佇列長度（約 12.6KB） |
+| `WIFI_USE_5G` | `1` | 頻段。1 = 5 GHz；0 = 2.4 GHz |
+| `CSI_CHANNEL` | `36`（5G）/ `11`（2.4G） | 固定通道。5 GHz 只能用非 DFS 通道 |
+| `WIFI_COUNTRY` | `"TW"` | 國碼，決定可發射的通道 |
+| `TX_MAC` | `1a:00:00:00:00:00` | TX 開機時把自己設成這個 MAC；RX 只收這個來源 |
+| `CSI_PKT_MAGIC` | `"CSI1"` | 封包內容開頭的標記，RX 據此找到 TX 序號 |
+
+### `firmware_tx/firmware_tx.ino` — 發射端
+
+| 設定 | 預設值 | 說明 |
+|------|-------|------|
+| `SEND_INTERVAL_MS` | `10` | 每幾 ms 送一個封包（10 = 100 Hz）。上限受 RX 序列埠約每秒 180 行限制 |
+| ESP-NOW 速率 | HT20 MCS0 | `esp_now_set_peer_rate_config`。預設 legacy 速率只給 LLTF（106 bytes），佈局不同 |
+
+以 `vTaskDelayUntil` 排程，長期平均剛好是 `SEND_INTERVAL_MS`、不會累積漂移。
+每秒在序列埠印一次 `[TX] seq ..., 本秒 N 筆, 累計錯誤 M`，TX 不必接 PC，這只是方便確認它在動。
+
+### `firmware_rx/firmware_rx.ino` — 接收端
+
+| 設定 | 預設值 | 說明 |
+|------|-------|------|
+| `CSI_QUEUE_LEN` | `24` | CSI 事件佇列長度（約 12.7KB） |
 | `csi_config` | HT20 + VHT 開、其餘關 | 只收 20MHz 的 HT/VHT 封包，佈局固定為 114 bytes |
-| 頻寬 | HT20 | `esp_wifi_set_bandwidths` 在 STA 端宣告只支援 20MHz |
-| 協定 | 最高 11n / 11ac | `esp_wifi_set_protocols` 停用 11ax；否則 Wi-Fi 6 路由器送 HE 封包，CSI 收不到 |
+| 混雜模式 | 開，只放行管理幀 | RX 不連線，靠混雜模式收 TX 的廣播（ESP-NOW 是 action frame） |
+| `TX_SILENCE_WARN_MS` | `1000` | 超過這麼久沒收到 TX 封包就印 `[RX] 警告`（`monitor.py` 會顯示） |
 
 **架構重點**：CSI 回呼**只**把資料丟進 FreeRTOS 佇列就返回，絕不在回呼裡做序列埠輸出。
 原因見[第 11 節](#11-開發過程中的重要發現)。輸出由 `loop()` 負責排空。
-回呼另外會過濾掉非路由器 BSSID 的封包，以及硬體標記通道估計無效的幀。
+回呼另外會過濾掉非 `TX_MAC` 的封包，以及硬體標記通道估計無效的幀。
 
 **輸出格式**：
 ```
-CSI_V4,<序號>,<長度>,<RSSI>,<型別>,<累計丟棄>,<主通道>,<次通道>,<fwi>,<虛1>,<實1>,<虛2>,<實2>,...
+CSI_V5,<序號>,<長度>,<RSSI>,<型別>,<累計丟棄>,<主通道>,<次通道>,<fwi>,<TX序號>,<虛1>,<實1>,<虛2>,<實2>,...
 ```
+- `序號` = RX 事件序號，比對跳號即知 RX → PC 段遺失
 - `型別` = `rx_ctrl.cur_bb_format`（1=11a/g、2=HT、3=VHT、4~7=HE）
 - `次通道` = 0 表示 20MHz；1/2 表示 40MHz 的上/下次通道
 - `fwi` = `first_word_invalid`，1 表示前 4 bytes（前兩條子載波）因 C5 硬體限制無效
+- `TX序號` = TX 封包內的序號（從 1 起算），比對跳號即知端到端遺失；0 表示封包內找不到
 - 每條子載波兩個 int8，**虛部在前、實部在後**（ESP-IDF 文件）
+- `monitor.py` 仍可讀路由器版的 `CSI_V4`（少了 TX序號欄，沒有端到端分析）
 
 ### `monitor.py` — 即時錄製
 
@@ -591,8 +628,8 @@ python batch_analyze.py
 這是**物理佈置**的差異，不是程式或收發鏈的問題。09/10 那批的 HOLD（閉氣）
 也整體偏高（中位 3.3 → 4.6，最高 6.1），使對照組更難排除。
 
-**下次錄製請一併記錄**：人相對於「ESP32 ↔ 路由器連線」的方位（正對／側身）、
-坐或站、與兩端各自的距離、衣物厚度、路由器與 ESP32 的擺放位置與高度。
+**下次錄製請一併記錄**：人相對於「TX ↔ RX 連線」的方位（正對／側身）、
+坐或站、與兩端各自的距離、衣物厚度、TX 與 RX 的擺放位置與高度。
 目前檔名只記了 P0/P05/P10/P15，資訊不足以回推這次為什麼變弱。
 
 ### 判定規則：為什麼拿掉共識度
@@ -653,12 +690,23 @@ ESP32 沒被 Windows 認到。`monitor.py` 只會挑有 VID/PID 的 USB 裝置�
 `monitor.py`、`batch_analyze.py`（不需序列埠）、Arduino IDE 的序列埠監控視窗
 **不能同時開著**。錄製前先確認只有一個程式在用。
 
+### RX 完全沒有 CSI（`monitor.py` 一直沒印出 `[韌體] CSI_V5 格式`）
+
+1. **TX 有在送嗎**：TX 接序列埠監控，應每秒印 `本秒 100 筆`、`累計錯誤` 不增加
+2. **兩邊設定一致嗎**：`WIFI_USE_5G`、`CSI_CHANNEL` 不同就收不到
+3. **MAC 對得上嗎**：TX 開機印的 `[TX] MAC` 必須等於 RX 的 `TX_MAC`
+4. **速率設定生效了嗎**：TX 若退回 legacy 速率，RX 的 `csi_config` 不收 legacy，會完全沒資料。
+   TX 開機時 `esp_now_set_peer_rate_config` 失敗會停在 `[Error]` 訊息
+5. 有收到 `[RX] 已收到 TX 封包` 卻沒有 CSI 行 → 封包到了但格式不是 HT/VHT，同第 4 點
+
 ### 錄完發現丟失率不是 0
 
 看終端機的丟失率分析：
-- **「韌體自報丟棄」> 0** → 序列埠排不及，可加大 `CSI_QUEUE_LEN`
-- **「序號跳號」> 0** → 傳輸中遺失
+- **「韌體自報丟棄」> 0** → 序列埠排不及，可加大 `CSI_QUEUE_LEN`，或把 TX 的 `SEND_INTERVAL_MS` 調大
+- **「序號跳號」> 0** → RX → PC 傳輸中遺失
 - **「行截斷損壞」> 0** → 序列埠壅塞導致行被切斷
+- **端到端「空中遺失」偏高** → TX 與 RX 之間收訊不好或通道擁擠：拉近距離、
+  換一個乾淨的通道（兩片的 `CSI_CHANNEL` 一起改）
 
 ### 開機時出現一筆解析錯誤
 
@@ -783,13 +831,14 @@ ESP32 沒被 Windows 認到。`monitor.py` 只會挑有 VID/PID 的 USB 裝置�
 
 ### C5 版尚未實機驗證
 
-C5 韌體已編譯通過，但子載波佈局、fps、丟失率都還沒有實測數據。前一版的 fps（85）與
-丟失率結論不能直接套用。第一次錄製請特別確認結束報告中的：長度分布（應全為 114）、
-封包型別、通道分布（不應出現次通道）、first_word_invalid 比例。
+C5 TX/RX 韌體已以 arduino-esp32 3.3.10 編譯通過，`monitor.py` 的 CSI_V5 解析與端到端帳務
+已用模擬資料驗證，但**兩片實機對收尚未測試**。前一版的 fps（85）與丟失率結論不能直接套用。
+第一次錄製請特別確認結束報告中的：長度分布（應全為 114）、封包型別（應為 HT）、
+通道分布（不應出現次通道）、first_word_invalid 比例、端到端丟失率、平均 fps 是否接近 100。
 
 ### ~~韌體未過濾來源 MAC~~（C5 版已修正）
 
-前一版任何裝置的封包都會觸發 CSI。C5 版回呼只收路由器 BSSID 的封包。
+前一版任何裝置的封包都會觸發 CSI。C5 版回呼只收 `TX_MAC` 的封包。
 
 ### 其他
 

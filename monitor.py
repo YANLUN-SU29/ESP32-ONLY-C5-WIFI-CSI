@@ -159,6 +159,15 @@ esp_drop_total = 0      # ESP32 端自報的累計丟棄數（佇列滿 + 長度
 csi_lines = 0           # 完整收到且通過長度校驗的 CSI 行數
 truncated = 0           # 行被截斷（宣告長度與實得不符）
 
+# 端到端丟失（僅 CSI_V5：C5 TX → C5 RX 架構，封包內帶 TX 序號）
+# TX 序號跳號 = 從 TX 發出到寫進 PC 之間任一環節遺失（空中、RX 丟棄、序列埠）。
+first_tx_seq = None     # 本次錄製收到的第一個 TX 序號
+last_tx_seq = None
+tx_seq_lost = 0         # TX 序號跳號累計
+tx_seq_unknown = 0      # 封包內讀不到 TX 序號（tx_seq=0）的行數
+tx_resets = 0           # TX 序號倒退（TX 重開機）的次數
+tx_span = 0             # 已涵蓋的 TX 序號範圍（扣除重開機造成的斷點）
+
 
 class TruncatedLine(Exception):
     """CSI 行的宣告長度與實得不符（序列埠壅塞造成的截斷）。
@@ -201,6 +210,7 @@ def update(frame):
     global data_matrix, record_count, error_count, gap_count, last_sample_time
     global meta_reported, layout_skip, consecutive_errors, fwi_count
     global last_seq, seq_lost, esp_drop_total, csi_lines, truncated
+    global first_tx_seq, last_tx_seq, tx_seq_lost, tx_seq_unknown, tx_resets, tx_span
     updated = False
 
     # 序列埠若被拔掉，in_waiting 會直接拋例外，需在迴圈外攔下
@@ -217,9 +227,13 @@ def update(frame):
             raw_data = ser.readline().decode('utf-8').strip()
             if raw_data.startswith(("CSI_V3", "CSI_V2", "CSI_DATA")):
                 # S3 版韌體的輸出：佈局不同，硬套 C5 的索引會得到錯誤的子載波
-                raise ValueError("收到 S3 版韌體格式，請改燒本專案的 C5 firmware.ino")
-            if raw_data.startswith("CSI_V4"):
+                raise ValueError("收到 S3 版韌體格式，請改燒本專案的 C5 firmware_rx.ino")
+            if raw_data.startswith("[RX]"):
+                # RX 韌體的狀態提示（例如 TX 封包中斷/恢復），不寫入 CSV
+                print(f"[韌體] {raw_data}")
+            elif raw_data.startswith(("CSI_V4", "CSI_V5")):
                 # CSI_V4,<seq>,<len>,<rssi>,<bb_format>,<dropped>,<channel>,<second>,<fwi>,<csi...>
+                # CSI_V5 = V4 在 fwi 後多一個 <tx_seq>（C5 TX → C5 RX 架構）
                 tokens = raw_data.split(',')
                 kind = tokens[0]
                 seq = int(tokens[1])
@@ -230,7 +244,21 @@ def update(frame):
                 channel = int(tokens[6])
                 second = int(tokens[7])
                 fwi = int(tokens[8])
-                csi_numbers = [int(x) for x in tokens[9:] if x.strip() != ""]
+                if kind == "CSI_V5":
+                    tx_seq = int(tokens[9])
+                    csi_start = 10
+                else:
+                    tx_seq = None
+                    csi_start = 9
+                csi_numbers = [int(x) for x in tokens[csi_start:] if x.strip() != ""]
+
+                # 序號跳號 = 該行在 ESP32 到 PC 之間整行遺失（過去完全偵測不到）
+                # 必須在截斷檢查「之前」更新：截斷行的序號欄位仍完好，若不先記下，
+                # 下一行會把它再算成一次跳號，同一筆被「行截斷」與「序號跳號」重複計算。
+                if last_seq is not None and seq > last_seq + 1:
+                    seq_lost += seq - last_seq - 1
+                last_seq = seq
+                esp_drop_total = esp_dropped
 
                 # 長度與宣告不符代表該行被截斷（序列埠壅塞）。
                 # 單獨計數而不併入 error_count——後者要留給真正的非 CSI 雜訊行
@@ -246,11 +274,27 @@ def update(frame):
 
                 csi_lines += 1
 
-                # 序號跳號 = 該行在 ESP32 到 PC 之間整行遺失（過去完全偵測不到）
-                if last_seq is not None and seq > last_seq + 1:
-                    seq_lost += seq - last_seq - 1
-                last_seq = seq
-                esp_drop_total = esp_dropped
+                # TX 序號：只統計完整收到的行。截斷行的 TX 序號不採用，
+                # 它會在下一行表現為跳號——端到端來看它確實沒進 CSV，這樣算是對的。
+                if tx_seq is not None:
+                    if tx_seq == 0:
+                        tx_seq_unknown += 1
+                    elif last_tx_seq is None:
+                        first_tx_seq = tx_seq
+                        last_tx_seq = tx_seq
+                        tx_span = 1
+                    elif tx_seq == last_tx_seq:
+                        pass  # 重複的封包（廣播不重傳，理論上不會發生），不影響帳務
+                    elif tx_seq < last_tx_seq:
+                        # TX 重開機，序號從 1 重來：斷點前後各自計算，不算成遺失
+                        tx_resets += 1
+                        last_tx_seq = tx_seq
+                        tx_span += 1
+                        print(f"[警告] TX 序號倒退（{tx_seq}），TX 可能重開機了")
+                    else:
+                        tx_seq_lost += tx_seq - last_tx_seq - 1
+                        tx_span += tx_seq - last_tx_seq
+                        last_tx_seq = tx_seq
 
                 if not meta_reported:
                     meta_reported = True
@@ -401,7 +445,27 @@ finally:
                 print("    ⚠ 丟失率偏高。若韌體自報丟棄也大於 0，代表佇列排不及，"
                       "可加大 CSI_QUEUE_LEN 或改二進位輸出降低序列埠負載。")
     else:
-        print("\n  【丟失率分析】沒有收到任何 CSI_V4 資料")
+        print("\n  【丟失率分析】沒有收到任何 CSI 資料")
+
+    # ---- 端到端丟失（C5 TX → C5 RX，CSI_V5）----
+    # 上面的帳只涵蓋 RX → PC；空中遺失在 RX 根本沒收到，不會佔 RX 序號。
+    # TX 序號跳號則涵蓋全程：空中遺失 + RX 硬體標記無效 + RX 佇列滿 + 序列埠遺失。
+    if last_tx_seq is not None:
+        print(f"\n  【端到端分析（以 TX 序號計）】")
+        print(f"  - TX 序號範圍     ：{first_tx_seq} → {last_tx_seq}"
+              f"（涵蓋 {tx_span} 筆{f'，含 {tx_resets} 次 TX 重開機' if tx_resets else ''}）")
+        print(f"  - TX 序號跳號     ：{tx_seq_lost} 筆")
+        if tx_span > 0:
+            print(f"  - 端到端丟失率    ：{tx_seq_lost / tx_span * 100:.2f}%")
+        rx_side = seq_lost + truncated
+        air = tx_seq_lost - rx_side
+        print(f"  - 其中 RX→PC 段   ：約 {rx_side} 筆（序號跳號 + 行截斷）")
+        print(f"  - 其餘（空中遺失或 RX 硬體標記無效）：約 {max(air, 0)} 筆")
+        if tx_span > 0 and tx_seq_lost / tx_span > 0.05:
+            print("    ⚠ 端到端丟失偏高。若 RX→PC 段很小，問題在空中：拉近兩片距離、"
+                  "換一個較乾淨的通道（TX/RX 的 CSI_CHANNEL 要一起改）。")
+    if tx_seq_unknown:
+        print(f"  - 讀不到 TX 序號  ：{tx_seq_unknown} 筆（封包內找不到 magic，端到端統計不含這些）")
     if len_stats:
         total = sum(len_stats.values())
         print(f"  - CSI 原始長度分布：")
@@ -416,7 +480,8 @@ finally:
             f"ch{ch}{'' if sec == 0 else ('+' if sec == 1 else '-')} {c} 筆"
             for (ch, sec), c in sorted(channel_stats.items())))
         if any(sec != 0 for ch, sec in channel_stats):
-            print("      ⚠ 出現次通道（40MHz），請把路由器該頻段的頻寬改為 20MHz")
+            print("      ⚠ 出現次通道（40MHz）。C5 TX 架構下不應發生，請確認 TX 韌體的速率設定為 HT20；"
+                  "舊的路由器架構則請把路由器該頻段的頻寬改為 20MHz")
         print(f"  - first_word_invalid：{fwi_count} / {sum(len_stats.values())} 筆"
               f"（該條子載波已一律剔除，僅供參考）")
     if rssi_samples:
