@@ -38,21 +38,24 @@ GAP_WARN_THRESHOLD = 0.5  # 秒；相鄰兩筆樣本間隔超過此值視為訊�
 #   - S3：一個封包同時帶 LLTF + HT-LTF (+ STBC)，各 64 條串在一起（256/384 bytes）
 #   - C5：一個封包只帶一種 LTF。韌體只開 HT20/VHT20，固定為 114 bytes = 57 條
 #
-# C5 HT20/VHT20 的陣列順序（ESP-IDF 文件，C5 Wi-Fi 廠商功能章節）：
-#   陣列索引  0~28 → 子載波  0 ~ +28
-#   陣列索引 29~56 → 子載波 -28 ~ -1
+# C5 HT20/VHT20 的陣列順序（實測，2026-11-18）：單純依頻率由低到高
+#   陣列索引  0~27 → 子載波 -28 ~ -1
+#   陣列索引    28 → DC（恆為 0）
+#   陣列索引 29~56 → 子載波  +1 ~ +28
 #
-# 剔除：
-#   - 陣列索引 0（子載波 0）：DC，文件列為無效子載波
-#   - 陣列索引 1（子載波 +1）：C5 的 first_word_invalid——硬體限制使前 4 bytes
-#     （即前兩條子載波）可能無效。若只在旗標為 1 時剔除，欄位會時有時無、
-#     時間序列斷裂，故一律剔除，只損失 1 條。
-# 欄位依實體頻率由低到高排列（-28..-1, +2..+28），熱力圖上相鄰列即相鄰頻率。
+# 這和 ESP-IDF 文件的表格（「0~28, -28~-1」）不同。舊版照文件寫，結果 DC 落在
+# 我們標成 +28 的欄位而恆為 0。以 data/CSI_test 的相位驗證：相鄰子載波的相位應平滑
+# 連續，照文件的排法在接合處誤差約 105°（等於完全對不上），照頻率排只有 4~10°；
+# 振幅在索引 56→2 跳 37%（其實是頻帶兩端），在 27→29 只差 5.7%（隔著 DC 相鄰）。
+#
+# 只剔除 DC。索引 0、1（-28、-27）是 first_word_invalid 涵蓋的前 4 bytes，
+# 但三筆空房間共 18.5 萬幀旗標全為 0，故保留；萬一某幀旗標為 1，沿用上一幀的值，
+# 避免欄位時有時無、時間序列斷裂。
 EXPECTED_LEN = 114                                        # bytes，其他長度整幀丟棄
-_NEG = list(range(29, 57))                                # 子載波 -28 ~ -1
-_POS = list(range(2, 29))                                 # 子載波  +2 ~ +28
-SUBCARRIER_IDX = _NEG + _POS                              # 55 條（陣列索引）
-SUBCARRIER_FREQ = [k - 57 if k >= 29 else k for k in SUBCARRIER_IDX]  # 對應的子載波編號
+DC_IDX = 28
+FWI_IDX = (0, 1)                                          # first_word_invalid 涵蓋的陣列索引
+SUBCARRIER_IDX = [k for k in range(EXPECTED_LEN // 2) if k != DC_IDX]   # 56 條（陣列索引）
+SUBCARRIER_FREQ = [k - DC_IDX for k in SUBCARRIER_IDX]    # 對應的子載波編號 -28..-1, +1..+28
 SUBCARRIERS = len(SUBCARRIER_IDX)
 
 # rx_ctrl.cur_bb_format 的意義（esp_wifi_he_types.h）
@@ -76,6 +79,10 @@ if RECORD_PHASE:
     COLUMN_NAMES = [f"{n}_A" for n in _BASE_NAMES] + [f"{n}_P" for n in _BASE_NAMES]
 else:
     COLUMN_NAMES = list(_BASE_NAMES)
+
+# ESP 端的封包抵達時間（微秒，韌體 CSI_V5 起提供），放在 Timestamp 之後。
+# PC 端的 Timestamp 是在畫圖迴圈裡才蓋的，樣本一批一批到，不代表真正的取樣時刻。
+ESP_TIME_COL = "EspTime_us"
 
 print(f"\n[啟動] ESP32-C5 Wi-Fi 雷達 (CSV 錄製模式：{ACTION_LABEL} / 動態 COM 版)...")
 
@@ -138,7 +145,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 filename = os.path.join(DATA_DIR, f"CSI_{ACTION_LABEL}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.csv")
 csv_file = open(filename, 'w', newline='')
 csv_writer = csv.writer(csv_file)
-csv_writer.writerow(['Timestamp'] + COLUMN_NAMES)
+csv_writer.writerow(['Timestamp', ESP_TIME_COL] + COLUMN_NAMES)
 
 print(f"[錄製] CSV 輸出路徑：{filename}")
 
@@ -148,19 +155,23 @@ record_count = 0
 error_count = 0
 gap_count = 0
 layout_skip = 0       # 因長度不符預期佈局而丟棄的幀數
-fwi_count = 0         # first_word_invalid=1 的幀數（僅統計；該條子載波已一律剔除）
+fwi_count = 0         # first_word_invalid=1 的幀數（該幀 -28、-27 沿用上一幀的值）
+last_fwi_vals = {}    # 陣列索引 -> 最近一次有效的 (振幅, 相位)
 consecutive_errors = 0  # 連續失敗次數，用於偵測序列埠斷線
 first_sample_time = None  # 第一筆寫入 CSV 的 PC 時間，用於算平均 fps
+last_esp_us = None        # 上一筆寫入 CSV 的 ESP 時間（微秒）
+esp_intervals = []        # 相鄰兩筆的 ESP 端間隔（毫秒），結束時統計分布
 last_sample_time = None
 
 # 丟失率追蹤
+first_seq = None        # 本次錄製收到的第一個序號（ESP32 不會因開新錄製而重開機，序號是接續的）
 last_seq = None         # 上一筆的事件序號
 seq_lost = 0            # 序號跳號累計
 esp_drop_total = 0      # ESP32 端自報的累計丟棄數（佇列滿 + 長度異常）
 csi_lines = 0           # 完整收到且通過長度校驗的 CSI 行數
 truncated = 0           # 行被截斷（宣告長度與實得不符）
 
-# 端到端丟失（僅 CSI_V5：C5 TX → C5 RX 架構，封包內帶 TX 序號）
+# 端到端丟失（僅 CSI_V6：C5 TX → C5 RX 架構，封包內帶 TX 序號）
 # TX 序號跳號 = 從 TX 發出到寫進 PC 之間任一環節遺失（空中、RX 丟棄、序列埠）。
 first_tx_seq = None     # 本次錄製收到的第一個 TX 序號
 last_tx_seq = None
@@ -185,6 +196,12 @@ bb_format_stats = {}  # cur_bb_format -> 出現次數
 channel_stats = {}    # (主通道, 次通道) -> 出現次數
 rssi_samples = []
 meta_reported = False
+
+# 完整 57 條（含已剔除的 DC、+1）的振幅統計，用來核對佈局。
+# 正常應只有 DC（索引 28）恆為 0；若換韌體或 ESP-IDF 版本後佈局改變，這裡會先看出來。
+raw_amp_sum = np.zeros(EXPECTED_LEN // 2)
+raw_zero_count = np.zeros(EXPECTED_LEN // 2, dtype=int)
+raw_frames = 0
 
 # ----------------- [建立雙層視覺化畫布] -----------------
 fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 8), gridspec_kw={'height_ratios': [1, 1.5]})
@@ -212,9 +229,10 @@ fig.colorbar(cax, ax=ax2, label="Amplitude Fluctuation")
 def update(frame):
     global data_matrix, record_count, error_count, gap_count, last_sample_time
     global meta_reported, layout_skip, consecutive_errors, fwi_count
-    global last_seq, seq_lost, esp_drop_total, csi_lines, truncated
+    global first_seq, last_seq, seq_lost, esp_drop_total, csi_lines, truncated
+    global raw_amp_sum, raw_zero_count, raw_frames
     global first_tx_seq, last_tx_seq, tx_seq_lost, tx_seq_unknown, tx_resets, tx_span
-    global first_sample_time, tx_gap_events, tx_max_gap
+    global first_sample_time, tx_gap_events, tx_max_gap, last_esp_us
     updated = False
 
     # 序列埠若被拔掉，in_waiting 會直接拋例外，需在迴圈外攔下
@@ -235,9 +253,11 @@ def update(frame):
             if raw_data.startswith("[RX]"):
                 # RX 韌體的狀態提示（例如 TX 封包中斷/恢復），不寫入 CSV
                 print(f"[韌體] {raw_data}")
-            elif raw_data.startswith(("CSI_V4", "CSI_V5")):
-                # CSI_V4,<seq>,<len>,<rssi>,<bb_format>,<dropped>,<channel>,<second>,<fwi>,<csi...>
-                # CSI_V5 = V4 在 fwi 後多一個 <tx_seq>（C5 TX → C5 RX 架構）
+            elif raw_data.startswith(("CSI_V6", "CSI_V5", "CSI_V4")):
+                # CSI_V6,<seq>,<len>,<rssi>,<bb_format>,<dropped>,<channel>,<second>,<fwi>,<esp_us>,<tx_seq>,<csi...>
+                #   C5 TX → C5 RX 架構（firmware_rx）
+                # CSI_V5 同上但沒有 <tx_seq>（路由器版韌體，沒有端到端分析）
+                # CSI_V4 再少一個 <esp_us>（更舊的路由器版，CSV 的 EspTime_us 欄留空）
                 tokens = raw_data.split(',')
                 kind = tokens[0]
                 seq = int(tokens[1])
@@ -248,19 +268,22 @@ def update(frame):
                 channel = int(tokens[6])
                 second = int(tokens[7])
                 fwi = int(tokens[8])
-                if kind == "CSI_V5":
-                    tx_seq = int(tokens[9])
-                    csi_start = 10
-                else:
-                    tx_seq = None
-                    csi_start = 9
-                csi_numbers = [int(x) for x in tokens[csi_start:] if x.strip() != ""]
+                esp_us, tx_seq, data_start = "", None, 9
+                if kind in ("CSI_V5", "CSI_V6"):
+                    esp_us = int(tokens[9])
+                    data_start = 10
+                if kind == "CSI_V6":
+                    tx_seq = int(tokens[10])
+                    data_start = 11
+                csi_numbers = [int(x) for x in tokens[data_start:] if x.strip() != ""]
 
                 # 序號跳號 = 該行在 ESP32 到 PC 之間整行遺失（過去完全偵測不到）
                 # 必須在截斷檢查「之前」更新：截斷行的序號欄位仍完好，若不先記下，
                 # 下一行會把它再算成一次跳號，同一筆被「行截斷」與「序號跳號」重複計算。
                 if last_seq is not None and seq > last_seq + 1:
                     seq_lost += seq - last_seq - 1
+                if first_seq is None:
+                    first_seq = seq
                 last_seq = seq
                 esp_drop_total = esp_dropped
 
@@ -311,10 +334,12 @@ def update(frame):
                           f"({declared_len // 2} 條子載波) | RSSI {rssi} dBm | "
                           f"{BB_FORMAT_NAMES.get(bb_format, bb_format)} | 通道 {channel} ({band})")
                     print(f"[擷取] HT/VHT-LTF {SUBCARRIERS} 條"
-                          f"（子載波 {SUBCARRIER_FREQ[0]}~-1、+2~+{SUBCARRIER_FREQ[-1]}，"
-                          f"已剔除 DC 與 first_word 無效的 +1）")
+                          f"（子載波 {SUBCARRIER_FREQ[0]}~-1、+1~+{SUBCARRIER_FREQ[-1]}，已剔除 DC）")
                     print(f"[記錄] {'振幅 + 相位' if RECORD_PHASE else '僅振幅'}"
-                          f"，CSV 共 {len(COLUMN_NAMES) + 1} 欄")
+                          f"，CSV 共 {len(COLUMN_NAMES) + 2} 欄")
+                    if kind == "CSI_V4":
+                        print("[提示] 韌體為 V4，沒有 ESP 端時間戳（EspTime_us 欄留空），"
+                              "建議重燒最新 firmware_rx.ino")
 
                 # ESP-IDF 文件：每條子載波兩個 byte，「虛部在前、實部在後」。
                 # （S3 版把第一個 byte 當實部，振幅不受影響，但相位等於 π/2 - 真實相位；
@@ -331,6 +356,21 @@ def update(frame):
                     # 同一陣列索引會對應到不同的實體子載波，故整幀丟棄。
                     layout_skip += 1
                 else:
+                    raw_amp_sum += amplitudes
+                    raw_zero_count += np.asarray(amplitudes) == 0
+                    raw_frames += 1
+
+                    # first_word_invalid：前兩條（-28、-27）這幀無效，沿用上一幀的值
+                    if fwi:
+                        for i in FWI_IDX:
+                            if i in last_fwi_vals:
+                                amplitudes[i], held_phase = last_fwi_vals[i]
+                                if RECORD_PHASE:
+                                    phases[i] = held_phase
+                    else:
+                        for i in FWI_IDX:
+                            last_fwi_vals[i] = (amplitudes[i], phases[i] if RECORD_PHASE else None)
+
                     # 折線圖與熱力圖只顯示振幅，故振幅單獨留一份
                     amp_selected = [amplitudes[i] for i in SUBCARRIER_IDX]
                     row = amp_selected
@@ -348,9 +388,15 @@ def update(frame):
                         first_sample_time = now
                     last_sample_time = now
 
+                    # ESP 端間隔：這才是真正的取樣間隔。計數器約 71.6 分鐘回捲，以 2^32 取餘數處理
+                    if esp_us != "":
+                        if last_esp_us is not None:
+                            esp_intervals.append(((esp_us - last_esp_us) % (1 << 32)) / 1000)
+                        last_esp_us = esp_us
+
                     # CSV 寫入（常駐 file handle，定期 flush）
                     timestamp = datetime.datetime.now().strftime('%H:%M:%S.%f')
-                    csv_writer.writerow([timestamp] + row)
+                    csv_writer.writerow([timestamp, esp_us] + row)
                     record_count += 1
                     if record_count % 50 == 0:
                         csv_file.flush()
@@ -428,9 +474,8 @@ finally:
 
     # ---- 取樣率 ----
     # 用「總筆數 / 總時長」算平均 fps，和 analyzer_gui / batch_analyze 的算法一致。
-    # 不報逐筆間隔分布：PC 每 20ms 才成批讀一次序列埠，同一批的樣本時間幾乎相同，
-    # 逐筆間隔反映的是讀取節奏而不是 TX 的發送間隔（見 README 第 11 節）。
-    # 間隔是否均勻改看 TX 序號：沒有跳號就代表每 SEND_INTERVAL_MS 都有一筆。
+    # 逐筆間隔只用 ESP 時間算：PC 每 20ms 才成批讀一次序列埠，同一批的樣本 PC 時間幾乎相同，
+    # PC 端的逐筆間隔反映的是讀取節奏而不是取樣間隔（見 README 第 11 節）。
     tx_rate = None
     if first_sample_time is not None and last_sample_time > first_sample_time:
         duration = last_sample_time - first_sample_time
@@ -444,16 +489,23 @@ finally:
             if fps < tx_rate * 0.95:
                 print(f"    ⚠ fps 比 TX 發送率低 {(1 - fps / tx_rate) * 100:.1f}%，"
                       "差額就是遺失或被丟棄的封包，見下方分析")
+        if esp_intervals:
+            iv = np.asarray(esp_intervals)
+            print(f"  - 樣本間隔（ESP）  ：中位數 {np.median(iv):.2f} ms，"
+                  f"p95 {np.percentile(iv, 95):.2f} ms，最大 {iv.max():.1f} ms"
+                  f"（C5 TX 預設應集中在 10 ms）")
 
     # ---- 丟失率 ----
     # 帳務說明：韌體是先 ++csi_seq 才入佇列，所以「佇列滿而被丟棄」的事件
     # 也已佔用一個序號，會表現為序號跳號。因此序號跳號已涵蓋 ESP32 端的佇列滿丟棄，
     # 兩者不可再相加（相加會重複計算）。
     # 長度異常的丟棄則發生在編號之前，不佔序號，只反映在韌體自報的 dropped 內。
+    # 序號要從本次收到的第一筆算起：ESP32 在兩次錄製之間不會重開機，序號是接續的。
+    # 舊版用「序號最大值」當總數，實測 3 筆空房間都多算出 18~33 萬筆不存在的「差」。
     if last_seq is not None:
-        numbered = last_seq          # ESP32 已編號的事件總數
+        numbered = last_seq - first_seq + 1   # 本次錄製期間 ESP32 編號的事件數
         print(f"\n  【丟失率分析】")
-        print(f"  - ESP32 已編號事件：{numbered} 筆（序號最大值）")
+        print(f"  - ESP32 已編號事件：{numbered} 筆（序號 {first_seq} ~ {last_seq}）")
         print(f"  - 完整收到        ：{csi_lines} 筆")
         print(f"  - 行截斷損壞      ：{truncated} 筆")
         print(f"  - 序號跳號        ：{seq_lost} 筆")
@@ -476,7 +528,7 @@ finally:
     else:
         print("\n  【丟失率分析】沒有收到任何 CSI 資料")
 
-    # ---- 端到端丟失（C5 TX → C5 RX，CSI_V5）----
+    # ---- 端到端丟失（C5 TX → C5 RX，CSI_V6）----
     # 上面的帳只涵蓋 RX → PC；空中遺失在 RX 根本沒收到，不會佔 RX 序號。
     # TX 序號跳號則涵蓋全程：空中遺失 + RX 硬體標記無效 + RX 佇列滿 + 序列埠遺失。
     if last_tx_seq is not None:
@@ -517,7 +569,18 @@ finally:
             print("      ⚠ 出現次通道（40MHz）。C5 TX 架構下不應發生，請確認 TX 韌體的速率設定為 HT20；"
                   "舊的路由器架構則請把路由器該頻段的頻寬改為 20MHz")
         print(f"  - first_word_invalid：{fwi_count} / {sum(len_stats.values())} 筆"
-              f"（該條子載波已一律剔除，僅供參考）")
+              f"（這些幀的 -28、-27 沿用上一幀的值）")
+    if raw_frames:
+        mean_amp = raw_amp_sum / raw_frames
+        zero_pct = raw_zero_count / raw_frames * 100
+        print(f"  - 佈局核對：完整 {len(mean_amp)} 條的平均振幅（{raw_frames} 筆，依陣列索引）")
+        for start in range(0, len(mean_amp), 15):
+            seg = range(start, min(start + 15, len(mean_amp)))
+            print("      " + " ".join(f"[{i}]{mean_amp[i]:.0f}" for i in seg))
+        dead = [i for i in range(len(mean_amp)) if zero_pct[i] > 90]
+        print(f"      恆為 0（> 90% 的幀）的索引：{dead or '無'}"
+              f"　佈局假設 DC = 索引 {DC_IDX}（只剔除這一條）"
+              f"{'　✓ 相符' if dead == [DC_IDX] else '　⚠ 與假設不符，請把這段貼給維護者核對佈局'}")
     if rssi_samples:
         print(f"  - RSSI：平均 {sum(rssi_samples) / len(rssi_samples):.1f} dBm "
               f"(範圍 {min(rssi_samples)} ~ {max(rssi_samples)})")

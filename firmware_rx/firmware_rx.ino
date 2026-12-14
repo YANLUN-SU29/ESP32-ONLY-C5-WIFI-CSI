@@ -62,6 +62,7 @@ typedef struct __attribute__((packed)) {
 
 typedef struct {
   uint32_t seq;       // RX 事件序號，PC 端據此偵測 RX→PC 傳輸中遺失的行
+  uint32_t esp_us;    // rx_ctrl.timestamp：封包抵達時的 RX 本地時間（微秒，約 71.6 分鐘回捲）
   uint32_t tx_seq;    // TX 封包序號，PC 端據此算出端到端（含空中）遺失；0 = 讀不到
   uint16_t len;
   int8_t   rssi;
@@ -126,7 +127,8 @@ void _wifi_csi_cb(void *ctx, wifi_csi_info_t *data) {
 
   csi_item_t item;
   item.seq                = ++csi_seq;
-  item.tx_seq             = find_tx_seq(data->payload, data->payload_len);
+  item.esp_us             = data->rx_ctrl.timestamp;
+  item.tx_seq            = find_tx_seq(data->payload, data->payload_len);
   item.len                = len;
   item.rssi               = data->rx_ctrl.rssi;
   item.bb_format          = data->rx_ctrl.cur_bb_format;
@@ -143,12 +145,15 @@ void _wifi_csi_cb(void *ctx, wifi_csi_info_t *data) {
 
 
 // 由 loop() 呼叫，把佇列內的 CSI 格式化後輸出
-// 行格式：CSI_V5,<seq>,<len>,<rssi>,<bb_format>,<dropped>,<channel>,<second>,<fwi>,<tx_seq>,<csi...>
+// 行格式：CSI_V6,<seq>,<len>,<rssi>,<bb_format>,<dropped>,<channel>,<second>,<fwi>,<esp_us>,<tx_seq>,<csi...>
 //   seq       = RX 事件序號，PC 端比對跳號即知 RX→PC 傳輸中遺失了幾行
 //   dropped   = RX 端累計丟棄數（佇列滿 + 長度異常 + 硬體標記無效）
 //   bb_format = rx_ctrl.cur_bb_format（C5 的 rx_ctrl 沒有 sig_mode）
 //   fwi       = first_word_invalid，1 表示前 4 bytes（前兩條子載波）因硬體限制無效
-//   tx_seq    = TX 封包序號（V5 新增），PC 端比對跳號即知端到端遺失；0 表示讀不到
+//   esp_us    = 封包抵達的 RX 端時間（微秒，V5 起）。PC 端時間戳是在 monitor.py 畫圖迴圈裡
+//               才蓋的，樣本一批一批到，不能代表真正的取樣時刻；這個欄位才是。
+//   tx_seq    = TX 封包序號（V6 新增），PC 端比對跳號即知端到端遺失；0 表示讀不到
+//   （V5 是路由器版：有 esp_us、沒有 tx_seq。兩個欄位的位置與 V5 相容。）
 // 回傳是否有輸出任何資料，供 loop 決定要不要讓出 CPU
 bool drain_csi_queue() {
   static char line_buf[4096];
@@ -159,12 +164,12 @@ bool drain_csi_queue() {
     any = true;
     uint32_t dropped = queue_full_drop + oversize_drop + invalid_drop;
     int pos = 0;
-    pos += sprintf(line_buf + pos, "CSI_V5,%lu,%u,%d,%u,%lu,%u,%u,%u,%lu",
+    pos += sprintf(line_buf + pos, "CSI_V6,%lu,%u,%d,%u,%lu,%u,%u,%u,%lu,%lu",
                    (unsigned long)item.seq, (unsigned)item.len,
                    (int)item.rssi, (unsigned)item.bb_format,
                    (unsigned long)dropped, (unsigned)item.channel,
                    (unsigned)item.second, (unsigned)item.first_word_invalid,
-                   (unsigned long)item.tx_seq);
+                   (unsigned long)item.esp_us, (unsigned long)item.tx_seq);
     for (int i = 0; i < item.len; i++) {
       pos += sprintf(line_buf + pos, ",%d", item.buf[i]);
     }

@@ -1,21 +1,28 @@
 # 開發路線圖 (TODO)
 
 ## 🔄 ESP32-C5 移植（進行中）
-- [x] 韌體改用 C5 的 CSI API（`acquire_csi_ht20` / `acquire_csi_vht`），輸出格式升級為 CSI_V4。
+- [x] 韌體改用 C5 的 CSI API（`acquire_csi_ht20` / `acquire_csi_vht`），輸出格式升級為 CSI_V4（後續 V5 加入 ESP 時間戳）。
 - [x] 鎖定單一頻段（`WIFI_USE_5G`）與 20MHz 頻寬，只收路由器 BSSID 的封包。
 - [x] 路由器改為 Archer AX53（Wi-Fi 6）：C5 停用 11ax，讓路由器改送 HT/VHT 封包。
-- [x] `monitor.py` 改用 C5 HT20/VHT20 佈局（114 bytes → 55 條子載波），I/Q 改為虛部在前。
+- [x] `monitor.py` 改用 C5 HT20/VHT20 佈局（114 bytes → 56 條子載波），I/Q 改為虛部在前。
 - [x] 韌體以 arduino-esp32 3.3.10 編譯通過。
+- [x] 實機驗證路由器版（2026-11-17 空房間 3 筆）：長度全為 114、全為 VHT、ch36 無次通道、first_word_invalid 為 0。
+- [x] 量測 C5 + AX53 的 fps 與丟失率：TCP 敲門 100.0 fps、丟失 0、RSSI -39 dBm，空房間無 beamforming 斷層。
+- [x] 修正 `monitor.py` 丟失率核對：序號改從本次第一筆算起（ESP32 錄製之間不重開機）。
+- [x] 韌體 V5 加入 ESP 端微秒時間戳（`EspTime_us` 欄），分析程式優先用它當時間軸。
+- [x] 三支分析程式加入 `--trim`，預設扣除頭尾各 10 秒。
+- [x] **修正子載波佈局**：實測為依頻率排列（索引 k = 子載波 k-28，DC 在索引 28），與 ESP-IDF 文件表格不同。
+      以相位連續性驗證；改用 56 條，分析程式自動改正舊檔欄名。
 - [x] 發射端改為第二片 C5：`firmware_tx` 以 ESP-NOW 廣播 HT20 MCS0（100 Hz），
-      `firmware_rx` 改混雜模式只收 `TX_MAC`，輸出 CSI_V5（多 TX 序號）。
-- [x] `monitor.py` 支援 CSI_V5，新增端到端（含空中）丟失統計；修正截斷行被重複計為序號跳號。
+      `firmware_rx` 改混雜模式只收 `TX_MAC`，輸出 CSI_V6（V5 + TX 序號）。
+- [x] `monitor.py` 支援 CSI_V6，新增端到端（含空中）丟失統計；修正截斷行被重複計為序號跳號。
 - [x] `monitor.py` 結束報告加入平均 fps、TX 發送率、最長連續遺失；RX 開機後未收到 TX 時每 3 秒提醒。
-- [ ] 視實測端到端丟失率，評估以 TX 序號作為 CSV 時間軸並補齊遺失樣本（需同步改三支分析程式）。
-- [ ] 評估鎖定 RX 接收增益（AGC），降低增益漂移造成的振幅變異。
 - [ ] 實機驗證兩片對收：RX 收得到 CSI、封包型別為 HT、長度全為 114、無次通道。
 - [ ] 實機驗證 TX 的 `esp_wifi_set_mac` 生效（開機印出 `1a:00:00:00:00:00`）。
-- [ ] 量測 C5 TX → C5 RX 的實際 fps、樣本間隔分布、端到端丟失率（預期接近 100 Hz）。
-- [ ] 實機驗證：first_word_invalid 比例、無恆零欄位。
+- [ ] 確認結束報告的「佈局核對」只有 `[28]` 恆為 0（雙板版改收 HT，需再確認一次）。
+- [ ] 量測 C5 TX → C5 RX 的實際 fps 與端到端丟失率（預期接近 100 Hz）。
+- [ ] 視實測端到端丟失率，評估以 TX 序號補齊遺失樣本（時間軸已可用 `EspTime_us`）。
+- [ ] 評估鎖定 RX 接收增益（AGC），降低增益漂移造成的振幅變異。
 - [ ] 評估改收 HE-LTF（約 242 條子載波、490 bytes，fps 估計降到 40~50）是否值得。
 - [ ] 比較 5 GHz 與 2.4 GHz 的呼吸突出度，決定預設頻段。
 - [ ] 用 C5 資料重錄 EMPTY / GEO / HOLD 並重新校準門檻（前一版門檻不適用）。
