@@ -42,6 +42,8 @@ typedef struct __attribute__((packed)) {
 
 // 多久沒收到 TX 封包就在序列埠提醒（monitor.py 會把 [RX] 開頭的行顯示出來）
 #define TX_SILENCE_WARN_MS 1000
+// 開機後一直沒收到 TX 時，每隔多久提醒一次
+#define TX_WAIT_REMIND_MS  3000
 
 
 // ===== CSI 事件佇列 =====
@@ -267,7 +269,17 @@ void loop() {
   // 以 [RX] 開頭，monitor.py 會把這些行顯示在終端機（不會寫進 CSV）。
   static bool announced = false;
   static bool silent    = false;
-  if (tx_seen) {
+  if (!tx_seen) {
+    // 從沒收到過 TX：第一次對收最常見的狀況，沒有提示的話畫面會一片空白、看不出原因。
+    // 注意：CSI 回呼只對 HT/VHT 封包觸發，TX 若退回 legacy 速率也會落在這裡。
+    static uint32_t last_remind = 0;
+    if (millis() - last_remind >= TX_WAIT_REMIND_MS) {
+      last_remind = millis();
+      Serial.printf("[RX] 尚未收到 TX 封包（開機 %lu 秒）。請確認：TX 有電且序列埠顯示每秒約 100 筆、"
+                    "兩邊 CSI_CHANNEL 相同（目前 %d）、TX 開機印出的 MAC 等於 RX 的 TX_MAC\n",
+                    (unsigned long)(millis() / 1000), CSI_CHANNEL);
+    }
+  } else {
     // 先讀時間戳再取 millis()：反過來的話，回呼若剛好在兩者之間更新時間戳，
     // 相減會下溢成極大值而誤報靜默
     uint32_t last  = last_tx_rx_ms;

@@ -150,6 +150,7 @@ gap_count = 0
 layout_skip = 0       # 因長度不符預期佈局而丟棄的幀數
 fwi_count = 0         # first_word_invalid=1 的幀數（僅統計；該條子載波已一律剔除）
 consecutive_errors = 0  # 連續失敗次數，用於偵測序列埠斷線
+first_sample_time = None  # 第一筆寫入 CSV 的 PC 時間，用於算平均 fps
 last_sample_time = None
 
 # 丟失率追蹤
@@ -167,6 +168,8 @@ tx_seq_lost = 0         # TX 序號跳號累計
 tx_seq_unknown = 0      # 封包內讀不到 TX 序號（tx_seq=0）的行數
 tx_resets = 0           # TX 序號倒退（TX 重開機）的次數
 tx_span = 0             # 已涵蓋的 TX 序號範圍（扣除重開機造成的斷點）
+tx_gap_events = 0       # 發生跳號的次數（連續遺失算一次）
+tx_max_gap = 0          # 最長一次連續遺失的筆數
 
 
 class TruncatedLine(Exception):
@@ -211,6 +214,7 @@ def update(frame):
     global meta_reported, layout_skip, consecutive_errors, fwi_count
     global last_seq, seq_lost, esp_drop_total, csi_lines, truncated
     global first_tx_seq, last_tx_seq, tx_seq_lost, tx_seq_unknown, tx_resets, tx_span
+    global first_sample_time, tx_gap_events, tx_max_gap
     updated = False
 
     # 序列埠若被拔掉，in_waiting 會直接拋例外，需在迴圈外攔下
@@ -292,7 +296,11 @@ def update(frame):
                         tx_span += 1
                         print(f"[警告] TX 序號倒退（{tx_seq}），TX 可能重開機了")
                     else:
-                        tx_seq_lost += tx_seq - last_tx_seq - 1
+                        gap_n = tx_seq - last_tx_seq - 1
+                        if gap_n > 0:
+                            tx_gap_events += 1
+                            tx_max_gap = max(tx_max_gap, gap_n)
+                        tx_seq_lost += gap_n
                         tx_span += tx_seq - last_tx_seq
                         last_tx_seq = tx_seq
 
@@ -336,6 +344,8 @@ def update(frame):
                         if gap > GAP_WARN_THRESHOLD:
                             gap_count += 1
                             print(f"[警告] 偵測到訊號斷點：{gap:.2f}s（發生於第 {record_count + 1} 筆之前）")
+                    if first_sample_time is None:
+                        first_sample_time = now
                     last_sample_time = now
 
                     # CSV 寫入（常駐 file handle，定期 flush）
@@ -416,6 +426,25 @@ finally:
         print(f"  - 佈局不符丟棄：{layout_skip} 筆（長度不是 {EXPECTED_LEN} bytes，"
               f"多為 STBC 或 40MHz 封包，見下方長度分布）")
 
+    # ---- 取樣率 ----
+    # 用「總筆數 / 總時長」算平均 fps，和 analyzer_gui / batch_analyze 的算法一致。
+    # 不報逐筆間隔分布：PC 每 20ms 才成批讀一次序列埠，同一批的樣本時間幾乎相同，
+    # 逐筆間隔反映的是讀取節奏而不是 TX 的發送間隔（見 README 第 11 節）。
+    # 間隔是否均勻改看 TX 序號：沒有跳號就代表每 SEND_INTERVAL_MS 都有一筆。
+    tx_rate = None
+    if first_sample_time is not None and last_sample_time > first_sample_time:
+        duration = last_sample_time - first_sample_time
+        fps = (record_count - 1) / duration
+        print(f"\n  【取樣率】")
+        print(f"  - 錄製時長        ：{duration:.1f} 秒")
+        print(f"  - 平均 fps        ：{fps:.1f}（寫進 CSV 的筆數 / 時長）")
+        if tx_span > 1:
+            tx_rate = (tx_span - 1) / duration
+            print(f"  - TX 發送率       ：{tx_rate:.1f} 筆/秒（由 TX 序號推算，預設韌體應為 100）")
+            if fps < tx_rate * 0.95:
+                print(f"    ⚠ fps 比 TX 發送率低 {(1 - fps / tx_rate) * 100:.1f}%，"
+                      "差額就是遺失或被丟棄的封包，見下方分析")
+
     # ---- 丟失率 ----
     # 帳務說明：韌體是先 ++csi_seq 才入佇列，所以「佇列滿而被丟棄」的事件
     # 也已佔用一個序號，會表現為序號跳號。因此序號跳號已涵蓋 ESP32 端的佇列滿丟棄，
@@ -457,6 +486,11 @@ finally:
         print(f"  - TX 序號跳號     ：{tx_seq_lost} 筆")
         if tx_span > 0:
             print(f"  - 端到端丟失率    ：{tx_seq_lost / tx_span * 100:.2f}%")
+        if tx_gap_events:
+            # 散落的單筆遺失對 Welch PSD 影響不大；長串連續遺失則等於訊號中斷
+            gap_ms = f"，約 {tx_max_gap * 1000 / tx_rate:.0f} ms" if tx_rate else ""
+            print(f"  - 遺失分布        ：共 {tx_gap_events} 處，"
+                  f"最長一次連續遺失 {tx_max_gap} 筆{gap_ms}")
         rx_side = seq_lost + truncated
         air = tx_seq_lost - rx_side
         print(f"  - 其中 RX→PC 段   ：約 {rx_side} 筆（序號跳號 + 行截斷）")
